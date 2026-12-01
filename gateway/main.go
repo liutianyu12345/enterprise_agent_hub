@@ -1,12 +1,16 @@
 package main
 
-// Go 高性能接入层入口
 import (
+	"bufio"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"gateway/client"
@@ -16,126 +20,112 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// 前端测试控制台页面，编译时内嵌进二进制，无需额外静态文件服务器
-//
 //go:embed web/index.html
 var indexHTML []byte
 
-
 func main() {
-	//1.初始化Redis 客户端连接
-	redisAddr := os.Getenv("REDIS_ADDR")
-	if redisAddr == "" {
-		redisAddr = "localhost:6379"
+	agentURL := os.Getenv("AGENT_URL")
+	if agentURL == "" {
+		agentURL = "http://127.0.0.1:8000"
 	}
-	rdb := redis.NewClient(&redis.Options{
-		Addr:     redisAddr,
-		Password: "",
-		DB:       0,
-	})
-	//2. 初始化 Python Agent 客户端连接
-	agentBaseURL := os.Getenv("AGENT_URL")
-	if agentBaseURL == "" {
-		agentBaseURL = "http://localhost:8000"
-	}
-	agentCli := client.NewAgentClient(agentBaseURL)
-	//3. 创建Gin Web 引擎
 	r := gin.Default()
-	//4. 挂载全局令牌桶防刷限流中间件（每分钟每个IP最多30次请求）
-	r.Use(middleware.RedisTokenBucketLimiter(rdb, 30, time.Minute))
-	//健康检查探针(K8s/Docker 存活检测)
+	if err := r.SetTrustedProxies(nil); err != nil {
+		log.Fatal(err)
+	}
 	r.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"status": "ok",
-			"server": "Go Gateway",
-		})
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "server": "Go Gateway"})
 	})
-	//简易前端测试控制台：浏览器打开 http://localhost:8080/ 即可
 	r.GET("/", func(c *gin.Context) {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", indexHTML)
 	})
-	//5. 核心流式代理端点： POST/api/v1/agent/stream
-	r.POST("/api/v1/agent/stream", func(c *gin.Context) {
-		var req client.StreamTaskRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": "请求参数不规范: " + err.Error(),
-			})
-			return
-		}
-		if req.ThreadID == "" {
-			req.ThreadID = fmt.Sprintf("session_%d",
-				time.Now().UnixNano())
-		}
-		//A. 设置标准SSE响应头，告知浏览器这是一个分块长连接流
-		c.Writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		c.Writer.Header().Set("Cache-Control", "no-cache")
-		c.Writer.Header().Set("Connection", "keep-alive")
-		c.Writer.Header().Set("Transfer-Encoding", "chunked")
-		// 检查底层ResponseWriter是否支持Flush强制冲刷
-		flusher, ok := c.Writer.(http.Flusher)
-		if !ok {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "不支持Flush强制冲刷",
-			})
-			return
-		}
-		//B. 核心高并发控制：捕获客户端是否意外断开连接
-		clientClosed := c.Request.Context().Done()
-		//创建带超时的级联Context(最多允许执行120秒，避免Agent死循环挂死连接)
-		ctx, cancel := context.WithTimeout(c.Request.Context(),
-			120*time.Second)
-		defer cancel()
-		fmt.Printf("🚀 [Go Gateway] 收到新任务 (ThreadID: %s), 开启 SSE 实时转发...\n", req.ThreadID)
-		//C. 转发给Python Agent 并实时Flush到客户端
-		err := agentCli.ForwardStream(ctx, &req, func(line string) error {
-			select {
-			case <-clientClosed:
-				//客户端断开(如用户关了浏览器标签页)
-				fmt.Println("⚠️ [Go Gateway 警报] 客户端已断开，立即终止向下游推流以节省 Token！")
-				return fmt.Errorf("client closed")
-			default:
-				//将数据写入客户端响应体并Flush
-				fmt.Fprintf(c.Writer, "%s\n\n", line)
-				flusher.Flush()
-				return nil
+
+	api := r.Group("/api/v1/agent")
+	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
+		rdb := redis.NewClient(&redis.Options{
+			Addr:                  addr,
+			ContextTimeoutEnabled: true,
+			MaxRetries:            -1,
+		})
+		defer rdb.Close()
+		api.Use(middleware.FixedWindowLimiter(rdb, 30, time.Minute))
+	}
+	agent := client.NewAgentClient(agentURL)
+	api.POST("/stream", proxyAgent(agent, "/stream"))
+	api.POST("/approve", proxyAgent(agent, "/approve"))
+
+	addr := os.Getenv("GATEWAY_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+	log.Fatal(r.Run(addr))
+}
+
+func proxyAgent(agent *client.AgentClient, path string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10))
+		if err != nil {
+			status := http.StatusBadRequest
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				status = http.StatusRequestEntityTooLarge
 			}
-		})
-		if err != nil && err.Error() != "client closed" {
-			fmt.Printf("❌ [Go Gateway] 转发过程出错: %v\n", err)
-			fmt.Fprintf(c.Writer, "data: {\"error\": \"%s\"}\n\n", err.Error())
-			flusher.Flush()
-		}
-		//推送结束标志
-		fmt.Fprintf(c.Writer, "data: [DONE]\n\n")
-		flusher.Flush()
-		fmt.Printf("✅ [Go Gateway] 任务 (ThreadID: %s) 已完成，已推送所有数据到客户端\n", req.ThreadID)
-	})
-	//6. 人工审批恢复端点：POST/api/v1/agent/approve
-	r.POST("/api/v1/agent/approve", func(c *gin.Context) {
-		var req client.ApproveTaskRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": "请求参数不规范: " + err.Error(),
-			})
+			c.JSON(status, gin.H{"error": "无法读取请求内容或请求体过大。"})
 			return
 		}
-		c.Writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		c.Writer.Header().Set("Cache-Control", "no-cache")
-		flusher, _ := c.Writer.(http.Flusher)
-		fmt.Printf("🚀 [Go Gateway] 收到新审批任务 (ThreadID: %s，Approved: %v), 开启 SSE 实时转发...\n", req.ThreadID, req.Approved)
-		_ = agentCli.ForwardApprove(c.Request.Context(), &req, func(line string) error {
-			fmt.Fprintf(c.Writer, "%s\n\n", line)
-			flusher.Flush()
-			return nil
-		})
-		fmt.Fprintf(c.Writer, "data: [DONE]\n\n")
-		flusher.Flush()
-	})
-	//7. 启动HTTP监听于8080端口
-	port := ":8080"
-	fmt.Printf("🚀 [Go Gateway] 启动监听端口: %s\n", port)
-	if err := r.Run(port); err != nil {
-		panic(err)
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
+		defer cancel()
+		resp, err := agent.Forward(ctx, path, body)
+		if err != nil {
+			status := http.StatusBadGateway
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				status = http.StatusGatewayTimeout
+			}
+			if c.Request.Context().Err() == nil {
+				c.JSON(status, gin.H{"error": "Agent 服务暂不可用。"})
+			}
+			return
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			c.Header("Content-Type", resp.Header.Get("Content-Type"))
+			c.Status(resp.StatusCode)
+			_, _ = io.Copy(c.Writer, io.LimitReader(resp.Body, 32768))
+			return
+		}
+		if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Agent 返回了无效的响应类型。"})
+			return
+		}
+
+		c.Header("Content-Type", "text/event-stream; charset=utf-8")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("X-Accel-Buffering", "no")
+		c.Writer.WriteHeaderNow()
+		c.Writer.Flush()
+
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if _, err := io.WriteString(c.Writer, line); err != nil {
+				return
+			}
+			if strings.TrimRight(line, "\r\n") == "" {
+				c.Writer.Flush()
+			}
+			if strings.TrimSpace(line) == "data: [DONE]" {
+				_, _ = fmt.Fprint(c.Writer, "\n")
+				c.Writer.Flush()
+				return
+			}
+			if readErr != nil {
+				if c.Request.Context().Err() == nil {
+					_, _ = fmt.Fprint(c.Writer, "\n\ndata: {\"error\":\"Agent 流提前中断。\"}\n\ndata: [DONE]\n\n")
+					c.Writer.Flush()
+				}
+				return
+			}
+		}
 	}
 }
