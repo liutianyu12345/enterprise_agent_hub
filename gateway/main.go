@@ -35,11 +35,24 @@ func main() {
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "server": "Go Gateway"})
 	})
-	r.GET("/", func(c *gin.Context) {
+	legacy := func(c *gin.Context) {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", indexHTML)
-	})
+	}
+	r.GET("/legacy", legacy)
+	if address := os.Getenv("FRONTEND_URL"); address != "" {
+		frontend, err := serviceProxy(address)
+		if err != nil {
+			log.Fatal(err)
+		}
+		serveFrontend := func(c *gin.Context) { frontend.ServeHTTP(c.Writer, c.Request) }
+		r.GET("/", serveFrontend)
+		r.GET("/assets/*file", serveFrontend)
+	} else {
+		r.GET("/", legacy)
+	}
 
 	api := r.Group("/api/v1/agent")
+	workbench := r.Group("/api/v1/workbench")
 	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
 		rdb := redis.NewClient(&redis.Options{
 			Addr:                  addr,
@@ -48,7 +61,20 @@ func main() {
 		})
 		defer rdb.Close()
 		api.Use(middleware.FixedWindowLimiter(rdb, 30, time.Minute))
+		authLimiter := middleware.FixedWindowIPLimiter(rdb, 30, time.Minute)
+		workbench.Use(func(c *gin.Context) {
+			path := c.Request.URL.Path
+			if c.Request.Method == http.MethodPost && (path == "/api/v1/workbench/login" || path == "/api/v1/workbench/register") {
+				authLimiter(c)
+			}
+		})
 	}
+	workbenchUpstream, err := serviceProxy(agentURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+	workbench.GET("/*path", workbenchProxy(workbenchUpstream))
+	workbench.POST("/*path", workbenchProxy(workbenchUpstream))
 	agent := client.NewAgentClient(agentURL)
 	api.POST("/stream", proxyAgent(agent, "/stream"))
 	api.POST("/approve", proxyAgent(agent, "/approve"))
@@ -57,7 +83,8 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	log.Fatal(r.Run(addr))
+	server := &http.Server{Addr: addr, Handler: r, ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(server.ListenAndServe())
 }
 
 func proxyAgent(agent *client.AgentClient, path string) gin.HandlerFunc {

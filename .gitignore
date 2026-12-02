@@ -10,3 +10,5 @@ __pycache__/
 
 # 本地虚拟环境
 .venv/
+frontend/node_modules/
+frontend/dist/

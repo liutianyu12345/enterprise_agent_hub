@@ -18,9 +18,11 @@ from agent_service.scenarios import ScenarioID
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from agent_service.graph.workflow import hub_graph
+from agent_service.workbench.api import lifespan, router as workbench_router
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Enterprise Agent Hub", version="2.0.0")
+app = FastAPI(title="Enterprise Agent Hub", version="3.0.0", lifespan=lifespan)
+app.include_router(workbench_router)
 active_threads: set[str] = set()
 ThreadID = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Prompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]

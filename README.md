@@ -1,66 +1,81 @@
-# Enterprise Agent Hub · 订单运营工作台
+# Enterprise Agent Hub · 研发运维审批助手
 
-面向电商运营与研发协作的 Agent 项目。运营人员选择业务场景，系统检索作业规范、准备 Python 脚本草案，并给出样本分析结果。涉及批量关单时，负责人先复核影响范围，系统收到批准后再生成只读报告。
+在同一个工作台提交自然语言变更、补充缺失参数、核对规范、预演和审批。获批后由服务端执行登记的操作，申请人和审批人都能通过 SSE 查看进度及审计记录。
 
-## 可演示的业务场景
+## 启动
 
-| 场景 | 解决的问题 | 样本结果 |
+在仓库根目录执行。首次构建需要联网拉取基础镜像与依赖。
+
+```sh
+docker compose -p agent-hub-workbench up -d --build --wait
+```
+
+打开 [审批工作台](http://127.0.0.1:18081/)。Compose 启动 Vue、Go/Gin、FastAPI、PostgreSQL、Redis 和独立预演容器。`WORKBENCH_PORT` 可在环境中覆盖。
+
+| 角色 | 演示账号 | 演示密码 |
 | --- | --- | --- |
-| 支付对账 | 从已支付订单中找出金额不符和流水缺失 | 3 笔订单中发现 2 笔差异，列出订单号及差异类型 |
-| 批量关单评估 | 复核超期订单范围，再出具变更评估 | 审批前暂停。批准后列出 2 笔滞留至少 7 天的订单，也可以驳回任务 |
-| 支付异常日报 | 按失败原因汇总支付异常，确定排查顺序 | 第一次静态校验失败，修复一次后汇总 5 条记录，渠道超时 3 次 |
+| 申请人 | `applicant` | `apply-demo-2026` |
+| 值班审批人 | `approver` | `review-demo-2026` |
 
-![订单运营工作台中的批量关单复核页面](docs/workbench.png)
+也可在[注册页](http://127.0.0.1:18081/#register)创建自己的申请人账号。演示环境默认使用模型替身和本地测试资源。
 
-## 本地启动
+## 演示一 · 测试环境订单服务扩容
 
-需要 **Python 3.11+** 和 **Go 1.26+**。首次安装依赖需要联网。内置场景只读本地样本，无需模型密钥、Docker 或 Redis。
+1. 用申请人账号打开「新建申请 → 自然语言」，输入「把订单服务扩容到 5 个副本」。系统会询问缺失的环境，选择「提交澄清」并填写「测试环境」即可。也可以一次输入「把测试环境的订单服务扩容到 5 个副本」。
+2. 等待状态到「待审批」。打开审批材料，可查看 K8s YAML 草案、引用条款、预计影响、实际样本观测、静态规则和容器预演结果。
+3. 用另一个浏览器会话登录审批人，打开「待我审批」。可直接复核通过，也可输入「把超时时间改为 60 秒」并选择「让 Agent 修订」。新版计划会重新校验，历史版本和参数差异可回查。
+4. 对当前版本填写意见并通过。首次运行时，执行器将 PostgreSQL 中测试订单服务的副本数从 2 改为 5。详情保存获批版本、执行处理器、实际结果和审计时间线。
 
-```powershell
-git clone https://github.com/liutianyu12345/agent.git
-cd agent
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r agent_service/requirements.txt
-.\.venv\Scripts\python.exe -m uvicorn agent_service.server:app --host 127.0.0.1 --port 8000
-```
+生产环境越权或请求 20 个副本会被静态规则拦截。请求 9 个副本会超过本地样本配额 8，连续三轮预演失败后进入「待人工核对」。
 
-另开一个终端，在仓库根目录运行下面两行。
+## 演示二 · 发版前诊断
 
-```text
-cd gateway
-go run .
-```
+1. 申请人打开 [发版前诊断](http://127.0.0.1:18081/#diagnosis)，输入「帮我查一下测试环境发版前有哪些配置异常」。
+2. 工作台显示配置与调度事件的采集状态、来源及时间，并列出观测数值、阈值和规范依据。样本中调度失败事件 1 次，阈值为 0，原因标为「待验证」。
+3. 点击「生成待审计划」。系统将诊断证据带入一份只读复查申请，进入同一套预演和审批流程。
 
-打开 [订单运营工作台](http://127.0.0.1:8080/)。macOS 或 Linux 使用 `./.venv/bin/python` 运行依赖安装、服务启动和测试命令。
+「新建申请 → 手动模板」提供原有检查。[/legacy](http://127.0.0.1:18081/legacy) 保留原订单运营控制台和 LangGraph 演示。
 
-如果默认端口已被占用，用 `--port` 调整 Python 服务端口，再通过 Go 进程的 `AGENT_URL` 和 `GATEWAY_ADDR` 指定上游地址与网关监听地址。
-
-面试演示可以先跑「支付对账」，展示规约引用与差异明细。切到「批量关单评估」，在待复核状态批准生成报告或驳回。最后跑「支付异常日报」，查看首次校验错误、修复记录和最终汇总。
-
-## 架构
+## 架构与迁移
 
 ```mermaid
 flowchart LR
-    UI["运营工作台"] -->|"提交任务和复核决定"| GW["Go / Gin 网关"]
-    GW -->|"HTTP 转发和 SSE"| API["FastAPI"]
-    GW -.->|"可选限流"| REDIS[("Redis")]
-    API --> LG["LangGraph 工作流"]
-    LG --> KB["业务规约检索"]
-    LG --> DATA["内置样本分析"]
-    LG -.-> MODEL["可选兼容模型"]
-    LG --> CP[("内存检查点")]
+    UI["申请人 / 审批人"] --> Gateway["Go / Gin + SSE"]
+    Gateway --> API["FastAPI"]
+    Gateway -.-> Redis[("Redis")]
+    API --> Planner["LangGraph · 澄清 / BM25 + 向量 / 草案"]
+    Planner --> Sandbox["无网络容器 · 结构化预演"]
+    Planner --> DB[("PostgreSQL · 版本 / 证据 / 审批 / 审计")]
+    API --> DB
+    DB --> Worker["共享执行队列 · 登记处理器"]
+    Worker --> DB
 ```
 
-- **业务层**以样本订单、支付流水和异常记录生成可核对的业务结果。
-- **编排层**用 BM25、业务标签和 RRF 检索作业规范。LangGraph 负责脚本静态校验、最多 3 次修复、复核暂停和断点恢复。
-- **接入层**由 FastAPI 校验参数和发布任务事件，Go 网关转发 SSE，工作台展示规约来源、脚本草案、复核决定和报告。
+启动会自动应用迁移。已有 PostgreSQL 可配置 `WORKBENCH_DATABASE_URL` 后执行：
 
-项目以本地演示为目标。脚本草案只做静态校验，所有场景均保持真实业务数据原样。复核检查点保存在 Python 进程内，重启后清除。接口约定和扩展边界见 [架构与接口](docs/architecture.md)。
+```sh
+docker compose -p agent-hub-workbench run --rm agent python -m agent_service.workbench.migrate
+```
 
-## 运行测试
+迁移 `003` 增加计划和执行记录，并保留手动审批为版本 0。迁移 `004` 保存逐轮预演和核实记录，并保护计划版本为追加写入。审批绑定版本与 SHA-256 摘要。执行中断或观测状态改变时进入「待确认」，审批人可以读取并记录目标现状。
+
+访问 [Agent 流程、隔离与联调边界](docs/agent-delivery.md)、[审批系统与 API](docs/approval-workbench.md) 或 [旧版原型](docs/architecture.md)。
+
+## 验证
+
+推荐使用独立的 Compose 项目。接口测试会重启测试服务、强制中断运行任务和暂停预演服务。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-cd gateway
-go test ./...
+$env:WORKBENCH_PORT = "18082"
+$env:WORKBENCH_MODEL_MODE = "fixture"
+$env:WORKBENCH_STEP_SECONDS = "2"
+docker compose -p agent-hub-test up -d --build --wait
+$env:WORKBENCH_TEST_URL = "http://127.0.0.1:18082"
+$env:WORKBENCH_TEST_COMPOSE_PROJECT = "agent-hub-test"
+$env:WORKBENCH_TEST_RESTART = "1"
+python -m pip install httpx
+python -m unittest discover -s tests -p test_agent_change.py -v
+python -m unittest discover -s tests -p test_workbench.py -v
+docker compose -p agent-hub-test exec -T -e WORKBENCH_DATABASE_URL= agent python -m unittest discover -s tests -p test_planning_unit.py -v
+docker compose -p agent-hub-test exec -T -e WORKBENCH_DATABASE_URL= agent python -m unittest discover -s tests -p test_workflow.py -v
 ```

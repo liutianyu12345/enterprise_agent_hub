@@ -1,24 +1,93 @@
-# 本地中间件，默认只启动 Redis
-
 services:
-  # 1. 向量数据库 (Qdrant)
+  workbench-db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: workbench
+      POSTGRES_PASSWORD: ${WORKBENCH_POSTGRES_PASSWORD:-workbench-local-db}
+      POSTGRES_DB: workbench
+    volumes:
+      - workbench_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U workbench -d workbench"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+
+  sandbox:
+    build: ./agent_sandbox
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 32
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    volumes:
+      - rehearsal_exchange:/exchange
+
+  agent:
+    build:
+      context: .
+      dockerfile: agent_service/Dockerfile
+    depends_on:
+      workbench-db:
+        condition: service_healthy
+      sandbox:
+        condition: service_started
+    volumes:
+      - rehearsal_exchange:/exchange
+    environment:
+      WORKBENCH_DATABASE_URL: ${WORKBENCH_DATABASE_URL:-postgresql://workbench@workbench-db:5432/workbench}
+      PGPASSWORD: ${WORKBENCH_POSTGRES_PASSWORD:-workbench-local-db}
+      WORKBENCH_APPLICANT_PASSWORD: ${WORKBENCH_APPLICANT_PASSWORD:-apply-demo-2026}
+      WORKBENCH_APPROVER_PASSWORD: ${WORKBENCH_APPROVER_PASSWORD:-review-demo-2026}
+      WORKBENCH_SECURE_COOKIE: ${WORKBENCH_SECURE_COOKIE:-0}
+      WORKBENCH_STEP_SECONDS: ${WORKBENCH_STEP_SECONDS:-1}
+      WORKBENCH_TIMEOUT_SECONDS: ${WORKBENCH_TIMEOUT_SECONDS:-30}
+      WORKBENCH_SANDBOX_DIR: /exchange
+      WORKBENCH_MODEL_MODE: ${WORKBENCH_MODEL_MODE:-fixture}
+      WORKBENCH_MODEL_API_KEY: ${WORKBENCH_MODEL_API_KEY:-}
+      WORKBENCH_MODEL_NAME: ${WORKBENCH_MODEL_NAME:-deepseek-chat}
+      WORKBENCH_MODEL_BASE_URL: ${WORKBENCH_MODEL_BASE_URL:-https://api.deepseek.com}
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/workbench/ready', timeout=3).close()"]
+      interval: 3s
+      timeout: 5s
+      retries: 25
+
+  frontend:
+    build: ./frontend
+
+  gateway:
+    build: ./gateway
+    environment:
+      AGENT_URL: http://agent:8000
+      FRONTEND_URL: http://frontend:80
+      REDIS_ADDR: redis:6379
+      GATEWAY_ADDR: 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:${WORKBENCH_PORT:-18081}:8080"
+    depends_on:
+      agent:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+      redis:
+        condition: service_started
+
   qdrant:
     profiles: [extensions]
     image: qdrant/qdrant:latest
-    container_name: qdrant_rag
     ports:
       - "127.0.0.1:6333:6333"
     volumes:
       - qdrant_data:/qdrant/storage
 
-  # 2. 缓存与限流中心 (Redis)
-  redis:
-    image: redis:7-alpine
-    container_name: redis_gateway
-    ports:
-      - "127.0.0.1:6379:6379"
-
-  # 3. 可观测性平台 (Langfuse)
   langfuse:
     profiles: [extensions]
     image: ghcr.io/langfuse/langfuse:2
@@ -27,22 +96,24 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
-      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/langfuse
-      - NEXTAUTH_SECRET=secret123456789
-      - SALT=salt123456789
-      - NEXTAUTH_URL=http://localhost:3000
-      - TELEMETRY_ENABLED=false
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/langfuse
+      NEXTAUTH_SECRET: secret123456789
+      SALT: salt123456789
+      NEXTAUTH_URL: http://localhost:3000
+      TELEMETRY_ENABLED: "false"
 
   postgres:
     profiles: [extensions]
     image: postgres:15-alpine
     environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
-      - POSTGRES_DB=langfuse
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: langfuse
     volumes:
       - pgdata:/var/lib/postgresql/data
 
 volumes:
+  rehearsal_exchange:
+  workbench_data:
   qdrant_data:
   pgdata:
