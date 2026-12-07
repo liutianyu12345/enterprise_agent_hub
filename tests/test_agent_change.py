@@ -259,7 +259,6 @@ class AgentChanges(unittest.TestCase):
         finally:
             self.compose("start", "sandbox")
 
-    def test_06_legacy_route(self):
+    def test_06_legacy_ui_is_removed(self):
         response = httpx.get(BASE + "/legacy")
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("订单运营工作台", response.text)
+        self.assertEqual(response.status_code, 404)

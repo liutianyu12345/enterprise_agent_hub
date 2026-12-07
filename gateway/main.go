@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -20,9 +19,6 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-//go:embed web/index.html
-var indexHTML []byte
-
 func main() {
 	agentURL := os.Getenv("AGENT_URL")
 	if agentURL == "" {
@@ -35,10 +31,6 @@ func main() {
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "server": "Go Gateway"})
 	})
-	legacy := func(c *gin.Context) {
-		c.Data(http.StatusOK, "text/html; charset=utf-8", indexHTML)
-	}
-	r.GET("/legacy", legacy)
 	if address := os.Getenv("FRONTEND_URL"); address != "" {
 		frontend, err := serviceProxy(address)
 		if err != nil {
@@ -48,7 +40,9 @@ func main() {
 		r.GET("/", serveFrontend)
 		r.GET("/assets/*file", serveFrontend)
 	} else {
-		r.GET("/", legacy)
+		r.GET("/", func(c *gin.Context) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "前端服务未配置。"})
+		})
 	}
 
 	api := r.Group("/api/v1/agent")

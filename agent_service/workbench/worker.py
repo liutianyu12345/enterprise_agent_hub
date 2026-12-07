@@ -6,12 +6,18 @@ import logging
 from psycopg import Error
 from psycopg_pool import PoolTimeout
 
+from agent_service.workbench.refunds import run_refund
 from agent_service.workbench.templates import execute
 
 logger = logging.getLogger(__name__)
 
 
 async def run_job(repository, job, step_seconds):
+    if job["kind"] == "refund":
+        await asyncio.sleep(step_seconds)
+        await run_refund(repository.pool, job)
+        return
+
     if job["kind"] == "change":
         await asyncio.sleep(step_seconds)
         if await repository.advance(job, "RUNNING", "重新核对获批版本、环境、租户和执行权限。"):

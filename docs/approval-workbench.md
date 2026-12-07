@@ -41,7 +41,7 @@ stateDiagram-v2
 | `GET /templates` | 模板目录、参数选项、审批条件和预期结果 |
 | `POST /tasks` | 申请人提交 `template_id`、`parameters`、`reason`，请求头携带 UUID 型 `Idempotency-Key` |
 | `GET /tasks?scope=mine` | 申请人列表 |
-| `GET /tasks?scope=inbox`、`GET /tasks?scope=reviewed` | 审批人的待办及已处理记录 |
+| `GET /tasks?scope=inbox`、`GET /tasks?scope=reviewed` | 审批人的待办及已处理记录。传 `kind=refund` 时仅查询退款任务，再按原规则分页 |
 | `GET /tasks/{id}` | 状态、校验、审批、结果和按事件顺序排序的记录 |
 | `POST /tasks/{id}/decision` | 审批人提交 `approved` 布尔值及必填 `comment` |
 | `GET /tasks/{id}/events?after=0` | 已持久化的 SSE 事件，支持 `Last-Event-ID` |

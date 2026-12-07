@@ -25,6 +25,7 @@ from agent_service.workbench.change.policy import TENANT
 from agent_service.workbench.change.repository import ChangeConflict, ChangeMissing
 from agent_service.workbench.migrate import migrate
 from agent_service.workbench.repository import Conflict, MissingTask, PAGE_SIZE, Repository, TERMINAL
+from agent_service.workbench.support import MessageConflict, conversation_events_after, read_conversation, send_message
 from agent_service.workbench.templates import VERSION, catalog, prepare
 from agent_service.workbench.worker import worker_loop
 
@@ -199,6 +200,49 @@ class DiagnosticRequest(BaseModel):
     request: RequestText
 
 
+class SupportText(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: RequestText
+
+
+class SupportSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    order_id: Annotated[str, StringConstraints(pattern=r"^O-[0-9]{4,12}$")]
+
+
+@router.get("/support/conversation")
+async def support_conversation(user: CurrentAccount, service: Service):
+    require_role(user, "applicant")
+    async with service.repository.pool.connection() as db:
+        return await read_conversation(db, user.username)
+
+
+@router.get("/support/conversation/events")
+async def support_events(
+    request: Request, user: CurrentAccount, service: Service,
+    after: Annotated[int, Query(ge=0, le=MAX_CURSOR)] = 0,
+    last_event_id: Annotated[int | None, Header(alias="Last-Event-ID", ge=0, le=MAX_CURSOR)] = None,
+):
+    require_role(user, "applicant")
+    cursor = max(after, last_event_id or 0)
+
+    async def read_after(position):
+        return await conversation_events_after(service.repository.pool, user.username, position)
+
+    return event_stream(request, cursor, await read_after(cursor), read_after)
+
+
+@router.post("/support/messages")
+async def support_message(body: SupportText | SupportSelection, user: CurrentAccount, service: Service,
+                          key: Annotated[UUID, Header(alias="Idempotency-Key")]):
+    require_role(user, "applicant")
+    try:
+        async with service.repository.pool.connection() as db:
+            return await send_message(db, user.username, key, body.model_dump())
+    except MessageConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.get("/ready")
 async def ready(service: Service):
     async with service.repository.pool.connection() as db:
@@ -270,9 +314,10 @@ async def templates(user: CurrentAccount):
 
 @router.get("/tasks")
 async def list_tasks(service: Service, user: CurrentAccount,
-                     scope: Literal["mine", "inbox", "reviewed"], offset: Annotated[int, Query(ge=0)] = 0):
+                     scope: Literal["mine", "inbox", "reviewed"], offset: Annotated[int, Query(ge=0)] = 0,
+                     kind: Literal["refund"] | None = None):
     require_role(user, "applicant" if scope == "mine" else "approver")
-    items = await service.repository.list_tasks(user.username, scope, offset)
+    items = await service.repository.list_tasks(user.username, scope, offset, kind)
     return {"items": items[:PAGE_SIZE], "next_offset": offset + PAGE_SIZE if len(items) > PAGE_SIZE else None}
 
 
@@ -383,10 +428,18 @@ async def task_events(
     last_event_id: Annotated[int | None, Header(alias="Last-Event-ID", ge=0, le=MAX_CURSOR)] = None,
 ):
     cursor = max(after, last_event_id or 0)
-    first = await service.repository.events_after(task_id, user.username, cursor)
+
+    async def read_after(position):
+        return await service.repository.events_after(task_id, user.username, position)
+
+    first = await read_after(cursor)
     if first is None:
         raise HTTPException(404, "没有找到可查看的申请。")
 
+    return event_stream(request, cursor, first, read_after)
+
+
+def event_stream(request, cursor, first, read_after):
     async def stream():
         nonlocal cursor
         loop = asyncio.get_running_loop()
@@ -398,13 +451,13 @@ async def task_events(
             for event in snapshot["events"]:
                 cursor = event["id"]
                 yield f"id: {cursor}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if snapshot["status"] in TERMINAL or loop.time() >= deadline:
+            if snapshot.get("status") in TERMINAL or loop.time() >= deadline:
                 return
             if loop.time() >= heartbeat:
                 yield ": keep-alive\n\n"
                 heartbeat = loop.time() + 8
             await asyncio.sleep(0.3)
-            snapshot = await service.repository.events_after(task_id, user.username, cursor)
+            snapshot = await read_after(cursor)
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

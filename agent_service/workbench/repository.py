@@ -6,6 +6,7 @@ from psycopg.types.json import Jsonb
 
 from .change.repository import ChangeRepository
 from .events import record_event
+from .support import notify_buyer
 
 TERMINAL = frozenset({"SUCCEEDED", "REJECTED", "FAILED", "TIMED_OUT", "NEEDS_CONFIRMATION"})
 PAGE_SIZE = 30
@@ -107,7 +108,7 @@ class Repository(ChangeRepository):
                 if approved:
                     timeout = selected["material"]["plan"]["timeout_seconds"]
             elif version is not None or digest is not None or returned:
-                raise Conflict("手动模板使用原审批流程。")
+                raise Conflict("退款工单仅支持批准或驳回。" if task["kind"] == "refund" else "手动模板使用原审批流程。")
 
             status = "QUEUED" if approved else ("RETURNED" if returned else "REJECTED")
             decision = "approve" if approved else ("return" if returned else "reject")
@@ -125,21 +126,28 @@ class Repository(ChangeRepository):
             action = "APPROVED" if approved else status
             message = f"计划 v{version} · {comment}" if version else comment
             await record_event(db, task_id, reviewer, action, status, message)
+            if task["kind"] == "refund":
+                await notify_buyer(db, task_id, "的退款已获客服批准，正在等待执行核对。" if approved
+                                   else f"的退款申请已被客服驳回。审核说明：{comment}")
             return {"id": task_id, "status": status}
 
-    async def list_tasks(self, username: str, scope: str, offset: int) -> list[dict]:
+    async def list_tasks(self, username: str, scope: str, offset: int, kind: str | None = None) -> list[dict]:
         condition = {
             "mine": "t.applicant = %s",
             "inbox": "t.reviewer = %s AND t.status IN ('PENDING_APPROVAL', 'NEEDS_REVIEW')",
             "reviewed": """t.reviewer = %s AND t.status NOT IN ('PENDING_APPROVAL', 'NEEDS_REVIEW')
                         AND EXISTS (SELECT 1 FROM workbench_reviews done WHERE done.task_id = t.id)""",
         }[scope]
+        parameters = (username,)
+        if kind is not None:
+            condition += " AND t.kind = %s"
+            parameters += (kind,)
         async with self.pool.connection() as db:
             return await (await db.execute(f"""
                 SELECT {TASK_FIELDS} FROM workbench_tasks t
                 WHERE {condition}
                 ORDER BY t.created_at DESC, t.id DESC LIMIT %s OFFSET %s
-            """, (username, PAGE_SIZE + 1, offset))).fetchall()
+            """, (*parameters, PAGE_SIZE + 1, offset))).fetchall()
 
     async def detail(self, task_id: UUID, username: str) -> dict | None:
         async with self.pool.connection() as db:
@@ -156,6 +164,10 @@ class Repository(ChangeRepository):
                         'reviews', COALESCE((SELECT jsonb_agg(to_jsonb(pr) - 'task_id' ORDER BY pr.version DESC)
                              FROM workbench_reviews pr WHERE pr.task_id = t.id), '[]'::jsonb)
                     ) END AS change,
+                    CASE WHEN f.id IS NOT NULL THEN jsonb_build_object(
+                        'order_id', f.order_id, 'title', o.title, 'amount_cents', f.amount_cents,
+                        'policy_version', f.policy_version, 'evidence', f.evidence
+                    ) END AS refund,
                     COALESCE((
                         SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id)
                         FROM workbench_events e WHERE e.task_id = t.id
@@ -163,6 +175,8 @@ class Repository(ChangeRepository):
                 FROM workbench_tasks t LEFT JOIN workbench_changes c ON c.task_id = t.id
                 LEFT JOIN workbench_reviews r ON r.task_id = t.id AND r.version = COALESCE(c.current_version, 0)
                 LEFT JOIN workbench_change_executions x ON x.task_id = t.id
+                LEFT JOIN workbench_support_refunds f ON f.id = t.id
+                LEFT JOIN workbench_support_orders o ON o.buyer = f.buyer AND o.id = f.order_id
                 WHERE t.id = %s AND (t.applicant = %s OR t.reviewer = %s)
             """, (task_id, username, username))).fetchone()
 
@@ -251,3 +265,6 @@ class Repository(ChangeRepository):
                 if unfinished and task["kind"] == "change":
                     await self.finish_execution(db, task["id"], status)
                 await record_event(db, task["id"], "system", status, status, message)
+                if task["kind"] == "refund":
+                    await notify_buyer(db, task["id"], "的退款执行中断，请等待客服核对。" if unfinished
+                                       else "的退款排队超时，请等待客服核对。")
